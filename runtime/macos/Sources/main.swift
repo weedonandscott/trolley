@@ -87,7 +87,7 @@ func wakeupCallback(_ userdata: UnsafeMutableRawPointer?) {
 }
 
 func actionCallback(
-    _ app: ghostty_app_t?,
+    _ app: ghostty_app_t,
     _ target: ghostty_target_s,
     _ action: ghostty_action_s
 ) -> Bool {
@@ -150,36 +150,74 @@ func actionCallback(
 func readClipboardCallback(
     _ userdata: UnsafeMutableRawPointer?,
     _ loc: ghostty_clipboard_e,
-    _ state: UnsafeMutableRawPointer?
-) -> Bool {
-    guard let surface = gSurface else { return false }
-    if let str = NSPasteboard.general.string(forType: .string) {
-        str.withCString { ptr in
-            ghostty_surface_complete_clipboard_request(surface, ptr, state, false)
-        }
-        return true
+    _ state: UnsafeMutableRawPointer,
+    _ mimes: UnsafePointer<UnsafePointer<CChar>>,
+    _ mimesLen: Int,
+    _ list: Bool
+) -> ghostty_clipboard_read_result_e {
+    guard let surface = gSurface, loc != GHOSTTY_CLIPBOARD_PRIMARY else {
+        return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED
     }
-    return false
+    let wantsText = (0..<mimesLen).contains { i in
+        String(cString: mimes[i]) == "text/plain"
+    }
+    let str = NSPasteboard.general.string(forType: .string)
+    let text = wantsText ? str : nil
+    if text == nil && !list { return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE }
+    "text/plain".withCString { mime in
+        (text ?? "").withCString { data in
+            var contents: [ghostty_clipboard_content_s] = []
+            if let text {
+                contents.append(ghostty_clipboard_content_s(mime: mime, data: data, len: text.utf8.count))
+            }
+            let available: [UnsafePointer<CChar>] = list && str != nil ? [mime] : []
+            contents.withUnsafeBufferPointer { contentsBuf in
+                available.withUnsafeBufferPointer { availableBuf in
+                    var complete = ghostty_clipboard_complete_s(
+                        contents: contentsBuf.baseAddress,
+                        contents_len: contentsBuf.count,
+                        available: availableBuf.baseAddress,
+                        available_len: availableBuf.count,
+                        confirmed: false,
+                        remember: false
+                    )
+                    ghostty_surface_complete_clipboard_request(surface, &complete, state)
+                }
+            }
+        }
+    }
+    return GHOSTTY_CLIPBOARD_READ_STARTED
 }
 
 func confirmReadClipboardCallback(
     _ userdata: UnsafeMutableRawPointer?,
-    _ content: UnsafePointer<CChar>?,
-    _ state: UnsafeMutableRawPointer?,
+    _ confirm: UnsafePointer<ghostty_clipboard_confirm_s>,
+    _ state: UnsafeMutableRawPointer,
     _ request: ghostty_clipboard_request_e
 ) {
-    readClipboardCallback(userdata, GHOSTTY_CLIPBOARD_STANDARD, state)
+    guard let surface = gSurface else { return }
+    let c = confirm.pointee
+    var complete = ghostty_clipboard_complete_s(
+        contents: c.contents,
+        contents_len: c.contents_len,
+        available: c.available,
+        available_len: c.available_len,
+        confirmed: true,
+        remember: false
+    )
+    ghostty_surface_complete_clipboard_request(surface, &complete, state)
 }
 
 func writeClipboardCallback(
     _ userdata: UnsafeMutableRawPointer?,
     _ loc: ghostty_clipboard_e,
-    _ content: UnsafePointer<ghostty_clipboard_content_s>?,
+    _ content: UnsafePointer<ghostty_clipboard_content_s>,
     _ len: Int,
     _ confirm: Bool
 ) {
-    guard let content, len > 0 else { return }
-    let data = String(cString: content[0].data)
+    guard let entry = (0..<len).lazy.map({ content[$0] }).first(where: { ["text/plain", "text/plain;charset=utf-8", "UTF8_STRING", "TEXT", "STRING"].contains(String(cString: $0.mime)) })
+    else { return }
+    let data = String(decoding: UnsafeRawBufferPointer(start: entry.data, count: entry.len), as: UTF8.self)
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(data, forType: .string)
 }

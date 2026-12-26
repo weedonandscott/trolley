@@ -1,11 +1,8 @@
 const std = @import("std");
 const common = @import("common");
-const ghostty = @cImport(@cInclude("ghostty.h"));
-const glfw = @cImport({
-    @cDefine("GLFW_INCLUDE_NONE", {});
-    @cInclude("GLFW/glfw3.h");
-});
-const trolley = @cImport(@cInclude("trolley.h"));
+const ghostty = @import("ghostty_c");
+const glfw = @import("glfw_c");
+const trolley = @import("trolley_c");
 
 // Enable all log levels so we can see ghostty's internal logging.
 pub const std_options: std.Options = .{
@@ -127,48 +124,85 @@ fn actionCallback(
     }
 }
 
+const text_mime = [_][*c]const u8{"text/plain"};
+
 fn readClipboardCallback(
     _: ?*anyopaque,
-    _: ghostty.ghostty_clipboard_e,
+    location: ghostty.ghostty_clipboard_e,
     state: ?*anyopaque,
-) callconv(.c) bool {
-    const surface = g_surface orelse return false;
-    if (g_window) |win| {
-        const clip = glfw.glfwGetClipboardString(win);
-        if (clip) |str| {
-            ghostty.ghostty_surface_complete_clipboard_request(surface, str, state, false);
-            return true;
-        }
+    mimes: [*c]const [*c]const u8,
+    mimes_len: usize,
+    list: bool,
+) callconv(.c) ghostty.ghostty_clipboard_read_result_e {
+    const surface = g_surface orelse return ghostty.GHOSTTY_CLIPBOARD_READ_UNSUPPORTED;
+    const win = g_window orelse return ghostty.GHOSTTY_CLIPBOARD_READ_UNSUPPORTED;
+    if (location == ghostty.GHOSTTY_CLIPBOARD_PRIMARY) return ghostty.GHOSTTY_CLIPBOARD_READ_UNSUPPORTED;
+
+    const clip = glfw.glfwGetClipboardString(win);
+    const text = if (common.requestsPlainText(mimes, mimes_len)) clip else null;
+    if (text == null and !list) return ghostty.GHOSTTY_CLIPBOARD_READ_UNAVAILABLE;
+
+    var content: ghostty.ghostty_clipboard_content_s = undefined;
+    var complete: ghostty.ghostty_clipboard_complete_s = .{
+        .contents = null,
+        .contents_len = 0,
+        .available = null,
+        .available_len = 0,
+        .confirmed = false,
+        .remember = false,
+    };
+    if (text != null) {
+        const data: [*:0]const u8 = text;
+        content = .{ .mime = text_mime[0], .data = data, .len = std.mem.span(data).len };
+        complete.contents = &content;
+        complete.contents_len = 1;
     }
-    return false;
+    if (list and clip != null) {
+        complete.available = &text_mime;
+        complete.available_len = text_mime.len;
+    }
+    ghostty.ghostty_surface_complete_clipboard_request(surface, &complete, state);
+    return ghostty.GHOSTTY_CLIPBOARD_READ_STARTED;
 }
 
 fn confirmReadClipboardCallback(
     _: ?*anyopaque,
-    _: [*c]const u8,
+    confirm: [*c]const ghostty.ghostty_clipboard_confirm_s,
     state: ?*anyopaque,
     _: ghostty.ghostty_clipboard_request_e,
 ) callconv(.c) void {
     const surface = g_surface orelse return;
-    if (g_window) |win| {
-        const clip = glfw.glfwGetClipboardString(win);
-        if (clip) |str| {
-            ghostty.ghostty_surface_complete_clipboard_request(surface, str, state, false);
-        }
+    if (confirm == null) {
+        ghostty.ghostty_surface_deny_clipboard_request(surface, state);
+        return;
     }
+    const complete: ghostty.ghostty_clipboard_complete_s = .{
+        .contents = confirm.*.contents,
+        .contents_len = confirm.*.contents_len,
+        .available = confirm.*.available,
+        .available_len = confirm.*.available_len,
+        .confirmed = true,
+        .remember = false,
+    };
+    ghostty.ghostty_surface_complete_clipboard_request(surface, &complete, state);
 }
 
 fn writeClipboardCallback(
     _: ?*anyopaque,
     _: ghostty.ghostty_clipboard_e,
     content: [*c]const ghostty.ghostty_clipboard_content_s,
-    _: usize,
+    len: usize,
     _: bool,
 ) callconv(.c) void {
-    if (g_window) |win| {
-        if (content != null) {
-            glfw.glfwSetClipboardString(win, content[0].data);
-        }
+    const win = g_window orelse return;
+    if (content == null) return;
+    for (content[0..len]) |entry| {
+        if (!common.isTextMime(entry.mime)) continue;
+        const data: []const u8 = if (entry.data != null) entry.data[0..entry.len] else "";
+        const text = std.heap.page_allocator.dupeSentinel(u8, data, 0) catch return;
+        defer std.heap.page_allocator.free(text);
+        glfw.glfwSetClipboardString(win, text.ptr);
+        return;
     }
 }
 
@@ -263,7 +297,7 @@ var g_terminator_text_buf: [5]u8 = undefined;
 /// input method. Returns false on non-X11 platforms.
 fn detectExternalXim() bool {
     if (glfw.glfwGetPlatform() != glfw.GLFW_PLATFORM_X11) return false;
-    const xmods = std.posix.getenv("XMODIFIERS") orelse return false;
+    const xmods = common.processEnviron().getPosix("XMODIFIERS") orelse return false;
     const idx = std.mem.indexOf(u8, xmods, "@im=") orelse return false;
     const rest = xmods[idx + "@im=".len ..];
     const end = std.mem.indexOfScalar(u8, rest, '@') orelse rest.len;
@@ -692,8 +726,8 @@ fn translateMods(glfw_mods: c_int) ghostty.ghostty_input_mods_e {
 /// If a bundled fonts.conf exists (generated by the CLI when fonts are
 /// bundled), set FONTCONFIG_FILE so fontconfig picks up the bundled fonts
 /// directory. Must be called BEFORE ghostty_init.
-fn registerBundledFonts() void {
-    const path = common.getBundledPath("fonts.conf") orelse return;
+fn registerBundledFonts(io: std.Io) void {
+    const path = common.getBundledPath(io, "fonts.conf") orelse return;
     _ = common.setenvZ("FONTCONFIG_FILE", path.ptr);
 }
 
@@ -704,35 +738,41 @@ fn glfwErrorCallback(err: c_int, description: [*c]const u8) callconv(.c) void {
     std.debug.print("GLFW error {d}: {s}\n", .{ err, description });
 }
 
-/// Read the file paths passed on the command line. Must run before the chdir,
-/// and before ghostty_init, which replaces std.os.argv with its own argument
-/// slice. Moving the call after either one breaks this silently.
-fn captureOpenPaths() void {
-    const argv = std.os.argv;
-    if (argv.len <= 1) return;
-
+/// Read the file paths passed on the command line. Must run before the chdir;
+/// moving the call after it breaks this silently.
+fn captureOpenPaths(io: std.Io, process_args: std.process.Args) void {
     // Startup data that lives as long as the process; never freed.
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     const alloc = arena.allocator();
 
-    const args = alloc.alloc([]const u8, argv.len - 1) catch return;
-    for (argv[1..], 0..) |arg, i| args[i] = std.mem.span(arg);
+    const argv = process_args.toSlice(alloc) catch return;
+    if (argv.len <= 1) return;
 
-    g_open_paths = common.collectOpenPaths(alloc, args);
+    const args = alloc.alloc([]const u8, argv.len - 1) catch return;
+    for (argv[1..], 0..) |arg, i| args[i] = arg;
+
+    g_open_paths = common.collectOpenPaths(io, alloc, args);
 }
 
-pub fn main() !void {
+pub fn main(minimal: std.process.Init.Minimal) !void {
+    var io_impl: std.Io.Threaded = .init(std.heap.page_allocator, .{
+        .argv0 = .init(minimal.args),
+        .environ = minimal.environ,
+    });
+    defer io_impl.deinit();
+    const io = io_impl.io();
+
     // -- Drop open paths inherited from a parent launch (must precede ghostty_init) --
     common.clearInheritedOpenPaths();
 
-    // -- Capture open-with paths (must precede the chdir and ghostty_init) --
-    captureOpenPaths();
+    // -- Capture open-with paths (must precede the chdir) --
+    captureOpenPaths(io, minimal.args);
 
     // -- Change CWD to the exe's directory --
-    common.chdirToExeDir();
+    common.chdirToExeDir(io);
 
     // -- Load manifest for window config --
-    if (common.getBundledPath("trolley.toml")) |manifest_path| {
+    if (common.getBundledPath(io, "trolley.toml")) |manifest_path| {
         var ghostty_len: usize = 0;
         _ = trolley.trolley_load_manifest(manifest_path.ptr, &g_window_config, &ghostty_len);
     }
@@ -795,10 +835,10 @@ pub fn main() !void {
     glfw.glfwFocusWindow(window);
 
     // -- Load bundled environment variables (must precede ghostty_init) --
-    common.loadBundledEnvironment();
+    common.loadBundledEnvironment(io);
 
     // -- Register bundled fonts (must precede ghostty_init) --
-    registerBundledFonts();
+    registerBundledFonts(io);
 
     // -- Ghostty init --
     const init_result = ghostty.ghostty_init(0, null);
@@ -812,7 +852,7 @@ pub fn main() !void {
     }
 
     // Load bundled ghostty.conf next to the executable.
-    if (common.getBundledPath("ghostty.conf")) |path| {
+    if (common.getBundledPath(io, "ghostty.conf")) |path| {
         ghostty.ghostty_config_load_file(config, path.ptr);
     }
 

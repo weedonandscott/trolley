@@ -2,12 +2,13 @@
     .name = .trolley,
     .version = "0.12.0",
     .fingerprint = 0xd9ad4b953f1bc109,
-    .minimum_zig_version = "0.15.2",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .ghostty = .{ .path = "../ghostty" },
+        .translate_c = .{ .path = "../ghostty/pkg/translate-c" },
         .zigwin32 = .{
-            .url = "https://github.com/marlersoft/zigwin32/archive/ec98bb4d9eea532320a8551720a9e3ec6de64994.tar.gz",
-            .hash = "win32-25.0.28-preview-mX5pFWMt5QPTVIGh3r2-OpPunpcCCjApyRbA6Zn6WALH",
+            .url = "https://github.com/marlersoft/zigwin32/archive/e7573f0fe81d730bd54dd29af369fa393b372b76.tar.gz",
+            .hash = "win32-42.0.39-preview-mX5pFbT94wOrQ1prMoIqaoW_wWazM7T14XVLnrvyafKS",
             .lazy = true,
         },
         .glfw = .{

@@ -2,6 +2,7 @@
     .name = .hello,
     .version = "0.1.0",
     .fingerprint = 0x3610a686de6ebd51,
+    .minimum_zig_version = "0.17.0",
     .paths = .{
         "build.zig",
         "build.zig.zon",

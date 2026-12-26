@@ -42,22 +42,20 @@
             config.allowUnfree = true;
             overlays = [ rust-overlay.overlays.default ];
           };
-          zigPkg = (if intelMac then zig-x86_64-darwin else zig).packages.${system}."0.15.2";
+          zigPkg = (if intelMac then zig-x86_64-darwin else zig).packages.${system}."0.17.0";
           zon2nixPkg = (if intelMac then zon2nix-x86_64-darwin else zon2nix).packages.${system}.zon2nix;
         });
     in
     {
       packages = forEachSupportedSystem ({ pkgs, zigPkg, ... }: {
-        # ghostty/build.zig.zon.nix lives in a submodule, invisible to nix
+        # ghostty/deps/packages.nix lives in a submodule, invisible to nix
         # flakes.  CI copies it to nix/ghostty-deps.nix before evaluation
-        # (see `just stage-zig-deps`).
-        deps = pkgs.symlinkJoin {
-          name = "zig-packages";
-          paths = [
-            (pkgs.callPackage ./nix/ghostty-deps.nix { zig_0_15 = zigPkg; })
-            (pkgs.callPackage ./nix/extra-zig-deps.nix { zig_0_15 = zigPkg; })
-          ];
-        };
+        # (see `just build-deps`).
+        deps = (pkgs.callPackage ./nix/ghostty-deps.nix { zig_0_17 = zigPkg; }).overrideAttrs (old: {
+          buildCommand = old.buildCommand + ''
+            cp -R ${pkgs.callPackage ./nix/extra-zig-deps.nix { zig_0_17 = zigPkg; }}/. "$out"
+          '';
+        });
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "trolley";
           version = (lib.importTOML ./cli/Cargo.toml).package.version;
@@ -181,9 +179,8 @@
             export CC_aarch64_unknown_linux_musl="${muslCC}/bin/cc"
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="${muslCC}/bin/cc"
           '')) + lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
-            # Ghostty's build.zig eagerly builds for iOS even when we only need
-            # macOS. Nix only ships a macOS SDK, so we unset Nix's SDK env vars
-            # and let Zig discover the system Xcode which has all Apple SDKs.
+            # Unset Nix's SDK env vars and drop its xcrun from PATH, so Zig
+            # discovers the system Xcode.
             unset SDKROOT
             unset DEVELOPER_DIR
             export PATH=$(echo "$PATH" | awk -v RS=: -v ORS=: '$0 !~ /xcrun/ || $0 == "/usr/bin" {print}' | sed 's/:$//')

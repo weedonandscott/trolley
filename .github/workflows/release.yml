@@ -257,9 +257,6 @@ jobs:
       - name: Build and package
         shell: bash
         env:
-          # Keep the global cache on the same drive as the checkout (D:\) to
-          # work around ziglang/zig#25805 (assertion failure when cache and
-          # source are on different drives, fixed after 0.15.2).
           ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-global-cache
         run: |
           # Zig's HTTP client on Windows is flaky on GitHub Actions runners.

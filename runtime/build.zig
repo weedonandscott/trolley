@@ -1,4 +1,5 @@
 const std = @import("std");
+const translate_c = @import("translate_c");
 
 const Renderer = enum { opengl, metal };
 
@@ -41,7 +42,7 @@ const Platform = struct {
 
 /// Find a named artifact from a dependency, filtering by target to avoid
 /// ambiguity when the dependency installs multiple artifacts with the same
-/// name (e.g. ghostty installs one per XCFramework target on macOS).
+/// name.
 fn findArtifact(
     dep: *std.Build.Dependency,
     name: []const u8,
@@ -127,10 +128,11 @@ fn installVendored(b: *std.Build, target: std.Build.ResolvedTarget) !Vendored {
 
     var count: usize = 0;
     var verified: usize = 0;
-    if (b.build_root.handle.readFileAlloc(
-        b.allocator,
+    if (b.root.root_dir.handle.readFileAlloc(
+        b.graph.io,
         b.fmt("{s}/vendor.json", .{dir}),
-        1024 * 1024,
+        b.allocator,
+        .limited(1024 * 1024),
     )) |source| {
         const parsed = try std.json.parseFromSlice(std.json.Value, b.allocator, source, .{});
         const root = switch (parsed.value) {
@@ -228,11 +230,11 @@ pub fn build(b: *std.Build) !void {
         .@"font-backend" = platform.font_backend,
         .sentry = false,
         .i18n = false,
+        .@"emit-lib-vt" = false,
+        .@"emit-xcframework" = false,
+        .@"emit-macos-app" = false,
     });
 
-    // On macOS, ghostty's build creates multiple artifacts named "ghostty"
-    // (one per XCFramework target), so we disambiguate by matching our target.
-    // On other platforms there's only one, but findArtifact works either way.
     const ghostty_lib = findArtifact(ghostty_dep, "ghostty", target);
 
     // Pre-built Rust staticlib for manifest/config parsing.
@@ -249,10 +251,14 @@ pub fn build(b: *std.Build) !void {
         // etc.).  This is the same approach as GhosttyLib.initStatic: walk the
         // module graph to collect every linked .a, then merge with libtool.
         var lib_sources: std.ArrayListUnmanaged(std.Build.LazyPath) = .empty;
+        var seen: std.AutoHashMapUnmanaged(*std.Build.Step.Compile, void) = .empty;
         for (ghostty_lib.root_module.getGraph().modules) |mod| {
             for (mod.link_objects.items) |lo| {
                 switch (lo) {
-                    .other_step => |step| lib_sources.append(b.allocator, step.getEmittedBin()) catch @panic("OOM"),
+                    .other_step => |step| {
+                        const entry = seen.getOrPut(b.allocator, step) catch @panic("OOM");
+                        if (!entry.found_existing) lib_sources.append(b.allocator, step.getEmittedBin()) catch @panic("OOM");
+                    },
                     else => {},
                 }
             }
@@ -281,7 +287,7 @@ pub fn build(b: *std.Build) !void {
         // Debug info is 75% of the released Linux binary (126 MB -> 31 MB) and
         // only buys panic traces. Effectively "not Windows", which keeps its
         // own in a separate PDB; macOS returns at lib_only above.
-        .strip = os == .linux and optimize != .Debug,
+        .strip = os == .linux and optimize != .debug,
     });
     exe_mod.link_libc = true;
     exe_mod.link_libcpp = true;
@@ -300,6 +306,13 @@ pub fn build(b: *std.Build) !void {
 
             exe_mod.addIncludePath(glfw_include);
             exe_mod.addIncludePath(glfw_src);
+            try translate_c.addImportToModule(b, "glfw_c", exe_mod, .{
+                .source = .{ .includes = .{ .files = &.{.{ .path = "GLFW/glfw3.h" }} } },
+                .target = target,
+                .optimize = optimize,
+                .include_paths = &.{glfw_include},
+                .extra_args = &.{"-DGLFW_INCLUDE_NONE"},
+            });
 
             // X11 headers needed for GLFW compilation (types/structs only;
             // GLFW 3.4 loads libX11 etc. via dlopen so --as-needed means no
@@ -410,13 +423,29 @@ pub fn build(b: *std.Build) !void {
     });
     exe_mod.addImport("common", common_mod);
 
-    exe_mod.addIncludePath(ghostty_dep.path("include"));
+    try translate_c.addImportToModule(b, "ghostty_c", exe_mod, .{
+        .source = .{ .includes = .{ .files = &.{.{ .path = "ghostty.h" }} } },
+        .target = target,
+        .optimize = optimize,
+        .include_paths = &.{ghostty_dep.path("include")},
+        .extra_args = if (os == .windows) &.{"-DGHOSTTY_STATIC"} else &.{},
+    });
     exe_mod.linkLibrary(ghostty_lib);
+
+    const trolley_c = try translate_c.init(b, .{
+        .source = .{ .includes = .{
+            .generated_name = "trolley_c.h",
+            .files = &.{.{ .path = "trolley.h" }},
+        } },
+        .target = target,
+        .optimize = optimize,
+        .include_paths = &.{b.path("../config/include")},
+    });
+    exe_mod.addImport("trolley_c", trolley_c.mod);
+    common_mod.addImport("trolley_c", trolley_c.mod);
 
     // Link the config staticlib (manifest parsing). Attached to common_mod so
     // its standalone test binary links it too; the exe gets it via the import.
-    exe_mod.addIncludePath(b.path("../config/include"));
-    common_mod.addIncludePath(b.path("../config/include"));
     if (config_lib_path) |lib_path| {
         common_mod.addObjectFile(.{ .cwd_relative = lib_path });
     }
@@ -426,7 +455,7 @@ pub fn build(b: *std.Build) !void {
         .root_module = exe_mod,
     });
     // On Windows, use the GUI subsystem so no console window is spawned.
-    if (os == .windows) exe.subsystem = .Windows;
+    if (os == .windows) exe.subsystem = .windows;
     // GLFW loads X11/Wayland/GL via dlopen at runtime — the system libs
     // linked above are only needed for headers, not actual linking.
     // When cross-compiling, the host .so files may reference glibc symbols
@@ -461,11 +490,11 @@ pub fn build(b: *std.Build) !void {
     // refuses to start without it.
     const run_cmd = if (os == .windows) run: {
         const cmd = std.Build.Step.Run.create(b, "run trolley");
-        cmd.addArg(b.pathJoin(&.{ b.install_prefix, "bin", "trolley.exe" }));
+        cmd.addDirectoryArg(b.graph.path(.install_prefix, b.pathJoin(&.{ "bin", "trolley.exe" })));
         break :run cmd;
     } else b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
     // Test

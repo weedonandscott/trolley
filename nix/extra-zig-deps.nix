@@ -1,67 +1,46 @@
-# Extra Zig dependencies not covered by ghostty/build.zig.zon.nix.
+# Extra Zig dependencies not covered by ghostty/deps/packages.nix.
 # When updating a dep: change the url, update the zig hash from
 # runtime/build.zig.zon, and run `nix-prefetch-url <url>` piped through
 # `nix hash to-sri --type sha256` to get the new nix hash.
 {
   lib,
-  linkFarm,
   fetchurl,
-  fetchgit,
-  runCommandLocal,
-  zig_0_15,
+  runCommand,
+  zig_0_17,
   name ? "zig-extra-packages",
 }: let
-  unpackZigArtifact = {
-    name,
-    artifact,
-  }:
-    runCommandLocal name
-    {
-      nativeBuildInputs = [zig_0_15];
-    }
-    ''
-      hash="$(zig fetch --global-cache-dir "$TMPDIR" ${artifact})"
-      mv "$TMPDIR/p/$hash" "$out"
-      chmod 755 "$out"
-    '';
-
-  fetchZig = {
-    name,
-    url,
-    hash,
-  }: let
-    artifact = fetchurl {inherit url hash;};
-  in
-    unpackZigArtifact {inherit name artifact;};
-
-  fetchZigArtifact = {
-    name,
-    url,
-    hash,
-  }: let
-    parts = lib.splitString "://" url;
-    proto = builtins.elemAt parts 0;
-    path = builtins.elemAt parts 1;
-    fetcher = {
-      http = fetchZig {
-        inherit name hash;
-        url = "http://${path}";
-      };
-      https = fetchZig {
-        inherit name hash;
-        url = "https://${path}";
-      };
+  packages = {
+    "N-V-__8AAL40TADEbrysYHBl-UIZO4KiG4chP8pLDVDINGH4" = fetchurl {
+      url = "https://github.com/glfw/glfw/archive/refs/tags/3.4.tar.gz";
+      hash = "sha256-wDjTQgAjTQcfrpNFvEVeSo8vVEq2AVB2XXcE4I89rAE=";
     };
-  in
-    fetcher.${proto};
+  };
 in
-  linkFarm name [
-    {
-      name = "N-V-__8AAL40TADEbrysYHBl-UIZO4KiG4chP8pLDVDINGH4";
-      path = fetchZigArtifact {
-        name = "glfw";
-        url = "https://github.com/glfw/glfw/archive/refs/tags/3.4.tar.gz";
-        hash = "sha256-wDjTQgAjTQcfrpNFvEVeSo8vVEq2AVB2XXcE4I89rAE=";
-      };
+  runCommand name
+  {
+    nativeBuildInputs = [zig_0_17];
+  }
+  ''
+    mkdir "$out"
+
+    export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/cache"
+    mkdir -p "$ZIG_GLOBAL_CACHE_DIR"
+
+    unpack() {
+      local work="$TMPDIR/work/$1"
+      mkdir -p "$work"
+
+      local hash
+      if ! hash="$(cd "$work" && zig fetch "$2" 2>"$work/log")"; then
+        cat "$work/log" >&2
+        return 1
+      fi
+      if [ "$hash" != "$1" ]; then
+        echo "$2 is $hash to Zig, not $1" >&2
+        return 1
+      fi
+      tar -xzf "$ZIG_GLOBAL_CACHE_DIR/p/$1.tar.gz" -C "$out"
     }
-  ]
+
+    ${lib.concatStrings (lib.mapAttrsToList (hash: src: "unpack ${hash} ${src}\n") packages)}
+  ''

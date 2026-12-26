@@ -821,7 +821,7 @@ clean-fonts:
 build-deps:
     #!/usr/bin/env bash
     set -euo pipefail
-    cp ghostty/build.zig.zon.nix nix/ghostty-deps.nix
+    cp ghostty/deps/packages.nix nix/ghostty-deps.nix
     git add -f nix/ghostty-deps.nix nix/extra-zig-deps.nix
     nix build -L -v .#deps
     readlink ./result

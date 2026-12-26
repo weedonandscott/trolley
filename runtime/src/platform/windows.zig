@@ -2,22 +2,23 @@ const std = @import("std");
 const common = @import("common");
 const vendored = @import("vendored");
 const win32 = @import("win32");
-const ghostty = @cImport(@cInclude("ghostty.h"));
-const trolley = @cImport(@cInclude("trolley.h"));
+const ghostty = @import("ghostty_c");
+const trolley = @import("trolley_c");
 
 const wam = win32.ui.windows_and_messaging;
 const gdi = win32.graphics.gdi;
 const gl = win32.graphics.open_gl;
 const kbd = win32.ui.input.keyboard_and_mouse;
 const foundation = win32.foundation;
+const user32 = win32.user32;
 
 const HWND = foundation.HWND;
 const HDC = gdi.HDC;
 const HGLRC = gl.HGLRC;
-const LPARAM = foundation.LPARAM;
-const WPARAM = foundation.WPARAM;
-const LRESULT = foundation.LRESULT;
-const BOOL = foundation.BOOL;
+const LPARAM = win32.everything.LPARAM;
+const WPARAM = win32.everything.WPARAM;
+const LRESULT = win32.everything.LRESULT;
+const BOOL = win32.everything.BOOL;
 const TRUE: BOOL = 1;
 const FALSE: BOOL = 0;
 
@@ -254,9 +255,9 @@ var g_window_config: trolley.TrolleyGuiConfig = .{
 // launch. Captured before the chdir, since they may be CWD-relative.
 var g_open_paths: ?[:0]const u8 = null;
 
-fn loadBundledWindowIcon(width: i32, height: i32) ?wam.HICON {
+fn loadBundledWindowIcon(io: std.Io, width: i32, height: i32) ?wam.HICON {
     const icon_filename = std.mem.span(trolley.trolley_windows_icon_filename());
-    const path = common.getBundledPath(icon_filename) orelse return null;
+    const path = common.getBundledPath(io, icon_filename) orelse return null;
     defer std.heap.page_allocator.free(path);
 
     const wide_path = std.unicode.utf8ToUtf16LeAllocZ(std.heap.page_allocator, path) catch return null;
@@ -323,16 +324,16 @@ fn actionCallback(
                 var buf: [512]u16 = undefined;
                 const len = std.unicode.utf8ToUtf16Le(&buf, std.mem.span(title)) catch return true;
                 if (len < buf.len) buf[len] = 0;
-                _ = wam.SetWindowTextW(hwnd, @ptrCast(&buf));
+                _ = user32.SetWindowTextW(hwnd, @ptrCast(&buf));
             }
             return true;
         },
         ghostty.GHOSTTY_ACTION_QUIT => {
-            wam.PostQuitMessage(0);
+            user32.PostQuitMessage(0);
             return true;
         },
         ghostty.GHOSTTY_ACTION_CLOSE_WINDOW => {
-            wam.PostQuitMessage(0);
+            user32.PostQuitMessage(0);
             return true;
         },
         ghostty.GHOSTTY_ACTION_INITIAL_SIZE => {
@@ -351,7 +352,7 @@ fn actionCallback(
             const GWL_STYLE: i32 = -16;
             const win_style: u32 = @bitCast(GetWindowLongW(hwnd, GWL_STYLE));
             _ = AdjustWindowRectExForDpi(&rect, win_style, FALSE, 0, dpi);
-            _ = wam.SetWindowPos(
+            _ = user32.SetWindowPos(
                 hwnd,
                 null,
                 0,
@@ -389,75 +390,80 @@ fn actionCallback(
 
 fn readClipboardCallback(
     _: ?*anyopaque,
-    _: ghostty.ghostty_clipboard_e,
+    location: ghostty.ghostty_clipboard_e,
     state: ?*anyopaque,
-) callconv(.c) bool {
-    const surface = g_surface orelse return false;
-    const hwnd = g_hwnd orelse return false;
+    mimes: [*c]const [*c]const u8,
+    mimes_len: usize,
+    list: bool,
+) callconv(.c) ghostty.ghostty_clipboard_read_result_e {
+    const surface = g_surface orelse return ghostty.GHOSTTY_CLIPBOARD_READ_UNSUPPORTED;
+    const hwnd = g_hwnd orelse return ghostty.GHOSTTY_CLIPBOARD_READ_UNSUPPORTED;
+    if (location == ghostty.GHOSTTY_CLIPBOARD_PRIMARY) return ghostty.GHOSTTY_CLIPBOARD_READ_UNSUPPORTED;
 
-    if (openClipboard(hwnd)) {
-        defer closeClipboard();
-        const CF_UNICODETEXT = 13;
-        const handle = GetClipboardData(CF_UNICODETEXT);
-        if (handle) |h| {
-            const ptr = GlobalLock(h);
-            if (ptr) |p| {
-                defer _ = GlobalUnlock(h);
-                const wide: [*:0]const u16 = @ptrCast(@alignCast(p));
-                const utf8 = std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, std.mem.span(wide)) catch return false;
-                defer std.heap.page_allocator.free(utf8);
-                // Need null-terminated string for ghostty
-                const z = std.heap.page_allocator.dupeZ(u8, utf8) catch return false;
-                defer std.heap.page_allocator.free(z);
-                ghostty.ghostty_surface_complete_clipboard_request(surface, z.ptr, state, false);
-                return true;
-            }
-        }
-    }
-    return false;
+    const wants_text = common.requestsPlainText(mimes, mimes_len);
+    if (!wants_text and !list) return ghostty.GHOSTTY_CLIPBOARD_READ_UNAVAILABLE;
+
+    const text = clipboardText(hwnd);
+    defer if (text) |t| std.heap.page_allocator.free(t);
+    const serve = wants_text and text != null;
+    if (!serve and !list) return ghostty.GHOSTTY_CLIPBOARD_READ_UNAVAILABLE;
+
+    const utf8: []const u8 = text orelse "";
+    const contents = [_]ghostty.ghostty_clipboard_content_s{.{
+        .mime = "text/plain",
+        .data = utf8.ptr,
+        .len = utf8.len,
+    }};
+    const available = [_][*c]const u8{"text/plain"};
+    const complete: ghostty.ghostty_clipboard_complete_s = .{
+        .contents = &contents,
+        .contents_len = if (serve) 1 else 0,
+        .available = &available,
+        .available_len = if (list and text != null) 1 else 0,
+        .confirmed = false,
+        .remember = false,
+    };
+    ghostty.ghostty_surface_complete_clipboard_request(surface, &complete, state);
+    return ghostty.GHOSTTY_CLIPBOARD_READ_STARTED;
 }
 
 fn confirmReadClipboardCallback(
     _: ?*anyopaque,
-    _: [*c]const u8,
+    confirm: [*c]const ghostty.ghostty_clipboard_confirm_s,
     state: ?*anyopaque,
     _: ghostty.ghostty_clipboard_request_e,
 ) callconv(.c) void {
     const surface = g_surface orelse return;
-    const hwnd = g_hwnd orelse return;
-
-    if (openClipboard(hwnd)) {
-        defer closeClipboard();
-        const CF_UNICODETEXT = 13;
-        const handle = GetClipboardData(CF_UNICODETEXT);
-        if (handle) |h| {
-            const ptr = GlobalLock(h);
-            if (ptr) |p| {
-                defer _ = GlobalUnlock(h);
-                const wide: [*:0]const u16 = @ptrCast(@alignCast(p));
-                const utf8 = std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, std.mem.span(wide)) catch return;
-                defer std.heap.page_allocator.free(utf8);
-                const z = std.heap.page_allocator.dupeZ(u8, utf8) catch return;
-                defer std.heap.page_allocator.free(z);
-                ghostty.ghostty_surface_complete_clipboard_request(surface, z.ptr, state, false);
-            }
-        }
+    if (confirm == null) {
+        ghostty.ghostty_surface_deny_clipboard_request(surface, state);
+        return;
     }
+    const complete: ghostty.ghostty_clipboard_complete_s = .{
+        .contents = confirm[0].contents,
+        .contents_len = confirm[0].contents_len,
+        .available = confirm[0].available,
+        .available_len = confirm[0].available_len,
+        .confirmed = true,
+        .remember = false,
+    };
+    ghostty.ghostty_surface_complete_clipboard_request(surface, &complete, state);
 }
 
 fn writeClipboardCallback(
     _: ?*anyopaque,
     _: ghostty.ghostty_clipboard_e,
     content: [*c]const ghostty.ghostty_clipboard_content_s,
-    _: usize,
+    len: usize,
     _: bool,
 ) callconv(.c) void {
     if (content == null) return;
     const hwnd = g_hwnd orelse return;
-    const data = std.mem.span(content[0].data);
+    const data = for (content[0..len]) |entry| {
+        if (common.isTextMime(entry.mime)) break entry.data[0..entry.len];
+    } else return;
 
     // Convert UTF-8 to UTF-16
-    const wide = std.unicode.utf8ToUtf16LeAlloc(std.heap.page_allocator, data) catch return;
+    const wide = std.unicode.utf8ToUtf16LeAllocZ(std.heap.page_allocator, data) catch return;
     defer std.heap.page_allocator.free(wide);
 
     if (openClipboard(hwnd)) {
@@ -480,7 +486,7 @@ fn writeClipboardCallback(
 }
 
 fn closeSurfaceCallback(_: ?*anyopaque, _: bool) callconv(.c) void {
-    wam.PostQuitMessage(0);
+    user32.PostQuitMessage(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +507,17 @@ fn openClipboard(hwnd: HWND) bool {
 
 fn closeClipboard() void {
     _ = CloseClipboard();
+}
+
+fn clipboardText(hwnd: HWND) ?[]u8 {
+    if (!openClipboard(hwnd)) return null;
+    defer closeClipboard();
+    const CF_UNICODETEXT = 13;
+    const h = GetClipboardData(CF_UNICODETEXT) orelse return null;
+    const p = GlobalLock(h) orelse return null;
+    defer _ = GlobalUnlock(h);
+    const wide: [*:0]const u16 = @ptrCast(@alignCast(p));
+    return std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, std.mem.span(wide)) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -525,7 +542,7 @@ var g_composing: bool = false;
 // Win32 modifier translation
 // ---------------------------------------------------------------------------
 fn keyState(vk: kbd.VIRTUAL_KEY) u16 {
-    return @bitCast(kbd.GetKeyState(@intFromEnum(vk)));
+    return @bitCast(user32.GetKeyState(@backingInt(vk)));
 }
 
 fn translateMods() ghostty.ghostty_input_mods_e {
@@ -611,7 +628,7 @@ const CharBurst = struct {
 fn peekCharForKeydown(hwnd: HWND) CharBurst {
     var burst: CharBurst = .{};
     var m: wam.MSG = undefined;
-    while (wam.PeekMessageW(&m, hwnd, wam.WM_CHAR, wam.WM_CHAR, wam.PM_REMOVE) != 0) {
+    while (user32.PeekMessageW(&m, hwnd, wam.WM_CHAR, wam.WM_CHAR, wam.PM_REMOVE) != 0) {
         const unit: u16 = @intCast(m.wParam & 0xFFFF);
         const cp32 = combineSurrogate(unit) orelse continue;
         burst.seen += 1;
@@ -649,10 +666,10 @@ fn peekCharForKeydown(hwnd: HWND) CharBurst {
 fn peekDeadCharForKeydown(hwnd: HWND) bool {
     var dead = false;
     var m: wam.MSG = undefined;
-    while (wam.PeekMessageW(&m, hwnd, wam.WM_DEADCHAR, wam.WM_DEADCHAR, wam.PM_REMOVE) != 0) {
+    while (user32.PeekMessageW(&m, hwnd, wam.WM_DEADCHAR, wam.WM_DEADCHAR, wam.PM_REMOVE) != 0) {
         dead = true;
     }
-    while (wam.PeekMessageW(&m, hwnd, wam.WM_SYSDEADCHAR, wam.WM_SYSDEADCHAR, wam.PM_REMOVE) != 0) {
+    while (user32.PeekMessageW(&m, hwnd, wam.WM_SYSDEADCHAR, wam.WM_SYSDEADCHAR, wam.PM_REMOVE) != 0) {
         dead = true;
     }
     return dead;
@@ -681,7 +698,7 @@ fn sendStandaloneText(surface: ghostty.ghostty_surface_t, text: [*]const u8) voi
 /// Returns 0 for non-printable keys. Dead-key bit is masked off.
 fn unshiftedCodepoint(vk_wparam: WPARAM) u32 {
     const vk: u32 = @intCast(vk_wparam & 0xFFFF);
-    const mapped = kbd.MapVirtualKeyW(vk, wam.MAPVK_VK_TO_CHAR);
+    const mapped = user32.MapVirtualKeyW(vk, kbd.MAPVK_VK_TO_CHAR);
     var ch = mapped & 0x7FFFFFFF;
     if (ch >= 'A' and ch <= 'Z') ch = ch - 'A' + 'a';
     return if (ch >= 0x20) ch else 0;
@@ -693,7 +710,7 @@ fn unshiftedCodepoint(vk_wparam: WPARAM) u32 {
 fn windowProc(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) LRESULT {
     switch (msg) {
         wam.WM_KEYDOWN, WM_SYSKEYDOWN => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             const keycode = extractScancode(lParam);
             var mods = translateMods();
             const action: ghostty.ghostty_input_action_e = if ((@as(u64, @bitCast(lParam)) >> 30) & 1 != 0)
@@ -821,7 +838,7 @@ fn windowProc(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) callconv(.wi
             return 0;
         },
         wam.WM_KEYUP, WM_SYSKEYUP => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             const keycode = extractScancode(lParam);
             const mods = translateMods();
             const unshifted_codepoint = unshiftedCodepoint(wParam);
@@ -842,7 +859,7 @@ fn windowProc(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) callconv(.wi
             return 0;
         },
         wam.WM_CHAR => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
 
             const char_code: u16 = @intCast(wParam & 0xFFFF);
             const codepoint = combineSurrogate(char_code) orelse return 0;
@@ -866,58 +883,58 @@ fn windowProc(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) callconv(.wi
             return 0;
         },
         wam.WM_LBUTTONDOWN => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             _ = ghostty.ghostty_surface_mouse_button(surface, ghostty.GHOSTTY_MOUSE_PRESS, ghostty.GHOSTTY_MOUSE_LEFT, translateMods());
             return 0;
         },
         wam.WM_LBUTTONUP => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             _ = ghostty.ghostty_surface_mouse_button(surface, ghostty.GHOSTTY_MOUSE_RELEASE, ghostty.GHOSTTY_MOUSE_LEFT, translateMods());
             return 0;
         },
         wam.WM_RBUTTONDOWN => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             _ = ghostty.ghostty_surface_mouse_button(surface, ghostty.GHOSTTY_MOUSE_PRESS, ghostty.GHOSTTY_MOUSE_RIGHT, translateMods());
             return 0;
         },
         wam.WM_RBUTTONUP => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             _ = ghostty.ghostty_surface_mouse_button(surface, ghostty.GHOSTTY_MOUSE_RELEASE, ghostty.GHOSTTY_MOUSE_RIGHT, translateMods());
             return 0;
         },
         WM_MBUTTONDOWN => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             _ = ghostty.ghostty_surface_mouse_button(surface, ghostty.GHOSTTY_MOUSE_PRESS, ghostty.GHOSTTY_MOUSE_MIDDLE, translateMods());
             return 0;
         },
         WM_MBUTTONUP => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             _ = ghostty.ghostty_surface_mouse_button(surface, ghostty.GHOSTTY_MOUSE_RELEASE, ghostty.GHOSTTY_MOUSE_MIDDLE, translateMods());
             return 0;
         },
         wam.WM_MOUSEMOVE => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             const x: f64 = @floatFromInt(@as(i16, @truncate(@as(isize, lParam))));
             const y: f64 = @floatFromInt(@as(i16, @truncate(@as(isize, lParam) >> 16)));
             ghostty.ghostty_surface_mouse_pos(surface, x, y, translateMods());
             return 0;
         },
         wam.WM_MOUSEWHEEL => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             const delta: f64 = @floatFromInt(@as(i16, @truncate(@as(isize, @bitCast(wParam)) >> 16)));
             const scroll_y = delta / 120.0; // WHEEL_DELTA = 120
             ghostty.ghostty_surface_mouse_scroll(surface, 0, scroll_y, 0);
             return 0;
         },
         WM_MOUSEHWHEEL => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             const delta: f64 = @floatFromInt(@as(i16, @truncate(@as(isize, @bitCast(wParam)) >> 16)));
             const scroll_x = delta / 120.0; // WHEEL_DELTA = 120
             ghostty.ghostty_surface_mouse_scroll(surface, scroll_x, 0, 0);
             return 0;
         },
         wam.WM_SIZE => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             const width: u32 = @intCast(@as(u16, @truncate(@as(usize, @bitCast(lParam)))));
             const height: u32 = @intCast(@as(u16, @truncate(@as(usize, @bitCast(lParam)) >> 16)));
             if (width > 0 and height > 0) {
@@ -940,13 +957,13 @@ fn windowProc(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) callconv(.wi
             return 0;
         },
         WM_DPICHANGED => {
-            const surface = g_surface orelse return wam.DefWindowProcW(hwnd, msg, wParam, lParam);
+            const surface = g_surface orelse return user32.DefWindowProcW(hwnd, msg, wParam, lParam);
             const dpi: f32 = @floatFromInt(@as(u16, @truncate(wParam)));
             const scale = dpi / 96.0;
             ghostty.ghostty_surface_set_content_scale(surface, scale, scale);
             // Resize window to the suggested rectangle
             const rect: *const foundation.RECT = @ptrFromInt(@as(usize, @bitCast(lParam)));
-            _ = wam.SetWindowPos(
+            _ = user32.SetWindowPos(
                 hwnd,
                 null,
                 rect.left,
@@ -1001,14 +1018,14 @@ fn windowProc(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) callconv(.wi
             return 1;
         },
         wam.WM_CLOSE, wam.WM_DESTROY => {
-            wam.PostQuitMessage(0);
+            user32.PostQuitMessage(0);
             return 0;
         },
         WM_USER => {
             // Wakeup message from ghostty — just break out of MsgWaitForMultipleObjects
             return 0;
         },
-        else => return wam.DefWindowProcW(hwnd, msg, wParam, lParam),
+        else => return user32.DefWindowProcW(hwnd, msg, wParam, lParam),
     }
 }
 
@@ -1021,8 +1038,8 @@ fn windowProc(hwnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) callconv(.wi
 /// If a bundled fonts.conf exists (generated by the CLI when fonts are
 /// bundled), set FONTCONFIG_FILE so fontconfig picks up the bundled fonts
 /// directory. Must be called BEFORE ghostty_init.
-fn registerBundledFonts() void {
-    const path = common.getBundledPath("fonts.conf") orelse return;
+fn registerBundledFonts(io: std.Io) void {
+    const path = common.getBundledPath(io, "fonts.conf") orelse return;
     _ = common.setenvZ("FONTCONFIG_FILE", path.ptr);
 }
 
@@ -1030,14 +1047,14 @@ fn registerBundledFonts() void {
 // Modern OpenGL context creation (GL 4.3 core via WGL)
 // ---------------------------------------------------------------------------
 fn createModernGLContext(hwnd: HWND) !struct { hdc: HDC, hglrc: HGLRC } {
-    const hdc = gdi.GetDC(hwnd) orelse return error.GetDCFailed;
+    const hdc = user32.GetDC(hwnd) orelse return error.GetDCFailed;
 
     // Step 1: Set a basic pixel format and create a legacy context
     var pfd: gl.PIXELFORMATDESCRIPTOR = std.mem.zeroes(gl.PIXELFORMATDESCRIPTOR);
     pfd.nSize = @sizeOf(gl.PIXELFORMATDESCRIPTOR);
     pfd.nVersion = 1;
     pfd.dwFlags = @bitCast(@as(u32, 0x00000004 | 0x00000020 | 0x00000001)); // PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
-    pfd.iPixelType = @enumFromInt(0); // PFD_TYPE_RGBA
+    pfd.iPixelType = @fromBackingInt(0); // PFD_TYPE_RGBA
     pfd.cColorBits = 32;
     pfd.cDepthBits = 24;
     pfd.cStencilBits = 8;
@@ -1115,24 +1132,25 @@ fn createModernGLContext(hwnd: HWND) !struct { hdc: HDC, hglrc: HGLRC } {
 /// The contents are checked too, not just the names: these are loaded into our
 /// process, and whatever vouches for this executable rarely covers them. The
 /// list comes from vendor/<target>/vendor.json via the build.
-fn checkVendoredFiles() void {
+fn checkVendoredFiles(io: std.Io) void {
     for (vendored.verified) |entry| {
         const want = entry.sha256;
-        const path = common.getBundledPath(entry.name) orelse
+        const path = common.getBundledPath(io, entry.name) orelse
             fatal("Cannot locate the application directory.", .{});
         defer std.heap.page_allocator.free(path);
 
-        const file = std.fs.openFileAbsoluteZ(path, .{}) catch fatal(
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch fatal(
             "The application is missing a required file:\n\n{s}\n\n" ++
                 "The installation is incomplete or the file was removed " ++
                 "(some antivirus software quarantines it). Reinstall the application.",
             .{path},
         );
-        defer file.close();
+        defer file.close(io);
 
-        const contents = file.readToEndAlloc(
+        var reader = file.reader(io, &.{});
+        const contents = reader.interface.allocRemaining(
             std.heap.page_allocator,
-            16 * 1024 * 1024,
+            .limited(16 * 1024 * 1024),
         ) catch fatal(
             "The application cannot read a required file:\n\n{s}\n\n" ++
                 "The installation is incomplete or the file was removed " ++
@@ -1166,7 +1184,7 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
         std.unicode.utf8ToUtf16LeStringLiteral("The application cannot start.");
     // No window of ours exists yet, so without these the box can open behind
     // whatever launched us — indistinguishable from exiting silently.
-    _ = wam.MessageBoxW(null, msg_w.ptr, title, .{
+    _ = user32.MessageBoxW(null, msg_w.ptr, title, .{
         .ICONHAND = 1,
         .SETFOREGROUND = 1,
         .TOPMOST = 1,
@@ -1180,10 +1198,10 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
 /// Index of the first real argument. The registry open command leaves the exe
 /// path unquoted, so spaces in it make the parser split the path across several
 /// argv entries; skip however many of them spell out our own executable path.
-fn firstRealArg(alloc: std.mem.Allocator, argv: []const [:0]u8) usize {
+fn firstRealArg(io: std.Io, argv: []const [:0]const u8) usize {
     if (argv.len == 0) return 0;
-    const exe = std.fs.selfExePathAlloc(alloc) catch return 1;
-    defer alloc.free(exe);
+    var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const exe = exe_buf[0 .. std.process.executablePath(io, &exe_buf) catch return 1];
 
     var len: usize = 0;
     for (argv, 0..) |arg, i| {
@@ -1203,20 +1221,20 @@ fn firstRealArg(alloc: std.mem.Allocator, argv: []const [:0]u8) usize {
 /// Read the file paths passed on the command line. Must run before the chdir.
 /// Uses the process API rather than std.os.argv, which is empty on Windows;
 /// this decodes the UTF-16 command line.
-fn captureOpenPaths() void {
+fn captureOpenPaths(io: std.Io, process_args: std.process.Args) void {
     // Startup data that lives as long as the process; never freed.
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     const alloc = arena.allocator();
 
-    const argv = std.process.argsAlloc(alloc) catch return;
+    const argv = process_args.toSlice(alloc) catch return;
 
-    const first = firstRealArg(alloc, argv);
+    const first = firstRealArg(io, argv);
     if (argv.len <= first) return;
 
     const args = alloc.alloc([]const u8, argv.len - first) catch return;
     for (argv[first..], 0..) |arg, i| args[i] = arg;
 
-    g_open_paths = common.collectOpenPaths(alloc, args);
+    g_open_paths = common.collectOpenPaths(io, alloc, args);
 }
 
 fn consoleCtrlHandler(_: u32) callconv(.winapi) BOOL {
@@ -1224,7 +1242,7 @@ fn consoleCtrlHandler(_: u32) callconv(.winapi) BOOL {
     return TRUE;
 }
 
-pub fn main() !void {
+pub fn main(minimal: std.process.Init.Minimal) !void {
     // When launched from a terminal (e.g. `just run`), re-attach to the
     // parent console so stdout/stderr remain visible for debugging.
     // Fails silently when double-clicked or launched from an installer shortcut.
@@ -1237,19 +1255,26 @@ pub fn main() !void {
     // Load opengl32.dll for GL 1.1 function fallback in getProcAddress
     g_opengl32 = LoadLibraryA("opengl32.dll");
 
+    var io_impl: std.Io.Threaded = .init(std.heap.page_allocator, .{
+        .argv0 = .init(minimal.args),
+        .environ = minimal.environ,
+    });
+    defer io_impl.deinit();
+    const io = io_impl.io();
+
     // -- Drop open paths inherited from a parent launch (must precede ghostty_init) --
     common.clearInheritedOpenPaths();
 
     // -- Capture open-with paths (must precede the chdir below) --
-    captureOpenPaths();
+    captureOpenPaths(io, minimal.args);
 
     // -- Change CWD to the exe's directory --
-    common.chdirToExeDir();
+    common.chdirToExeDir(io);
 
-    checkVendoredFiles();
+    checkVendoredFiles(io);
 
     // -- Load manifest for window config --
-    if (common.getBundledPath("trolley.toml")) |manifest_path| {
+    if (common.getBundledPath(io, "trolley.toml")) |manifest_path| {
         var ghostty_len: usize = 0;
         _ = trolley.trolley_load_manifest(manifest_path.ptr, &g_window_config, &ghostty_len);
     }
@@ -1260,15 +1285,15 @@ pub fn main() !void {
     }
 
     // -- Load bundled environment variables (must precede ghostty_init) --
-    common.loadBundledEnvironment();
+    common.loadBundledEnvironment(io);
 
     // -- Register bundled fonts (must precede ghostty_init) --
-    registerBundledFonts();
+    registerBundledFonts(io);
 
     const initial_width: i32 = if (g_window_config.initial_width > 0) @intCast(g_window_config.initial_width) else 800;
     const initial_height: i32 = if (g_window_config.initial_height > 0) @intCast(g_window_config.initial_height) else 600;
-    g_window_icon_big = loadBundledWindowIcon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
-    g_window_icon_small = loadBundledWindowIcon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+    g_window_icon_big = loadBundledWindowIcon(io, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+    g_window_icon_small = loadBundledWindowIcon(io, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
 
     // -- Register window class --
     const hinstance: ?*anyopaque = GetModuleHandleW(null);
@@ -1281,13 +1306,13 @@ pub fn main() !void {
         .cbWndExtra = 0,
         .hInstance = @ptrCast(hinstance),
         .hIcon = g_window_icon_big,
-        .hCursor = wam.LoadCursorW(null, wam.IDC_ARROW),
+        .hCursor = user32.LoadCursorW(null, wam.IDC_ARROW),
         .hbrBackground = null,
         .lpszMenuName = null,
         .lpszClassName = class_name,
     };
 
-    if (wam.RegisterClassW(&wc) == 0) {
+    if (user32.RegisterClassW(&wc) == 0) {
         return error.RegisterClassFailed;
     }
 
@@ -1309,7 +1334,7 @@ pub fn main() !void {
     _ = AdjustWindowRectEx(&create_rect, style, FALSE, 0);
 
     const window_name = std.unicode.utf8ToUtf16LeStringLiteral("trolley");
-    const hwnd = wam.CreateWindowExW(
+    const hwnd = user32.CreateWindowExW(
         @bitCast(@as(u32, 0)), // no extended style
         class_name,
         window_name,
@@ -1350,7 +1375,7 @@ pub fn main() !void {
     }
 
     // Load bundled ghostty.conf next to the executable.
-    if (common.getBundledPath("ghostty.conf")) |path| {
+    if (common.getBundledPath(io, "ghostty.conf")) |path| {
         ghostty.ghostty_config_load_file(config, path.ptr);
     }
 
@@ -1423,15 +1448,15 @@ pub fn main() !void {
 
     // -- Show window --
     const show_cmd = if (g_window_config.maximized == 1) wam.SW_SHOWMAXIMIZED else wam.SW_SHOW;
-    _ = wam.ShowWindow(hwnd, show_cmd);
+    _ = user32.ShowWindow(hwnd, show_cmd);
 
     // -- Event loop --
     var msg: wam.MSG = undefined;
     while (true) {
-        while (wam.PeekMessageW(&msg, null, 0, 0, wam.PM_REMOVE) != 0) {
+        while (user32.PeekMessageW(&msg, null, 0, 0, wam.PM_REMOVE) != 0) {
             if (msg.message == wam.WM_QUIT) break;
-            _ = wam.TranslateMessage(&msg);
-            _ = wam.DispatchMessageW(&msg);
+            _ = user32.TranslateMessage(&msg);
+            _ = user32.DispatchMessageW(&msg);
         }
         if (msg.message == wam.WM_QUIT) break;
 
