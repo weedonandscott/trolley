@@ -293,9 +293,17 @@ fn swapBuffersCb(_: ?*anyopaque) callconv(.c) void {
     _ = SwapBuffers(g_hdc);
 }
 
+fn wglProc(name: [*:0]const u8) ?*const fn () callconv(.winapi) void {
+    const proc = wglGetProcAddress(name);
+    return switch (@as(isize, @bitCast(@intFromPtr(proc)))) {
+        -1...3 => null,
+        else => proc,
+    };
+}
+
 fn getProcAddress(name: [*c]const u8) callconv(.c) ?*const fn () callconv(.winapi) void {
     // Try WGL first (for GL extensions), fall back to opengl32.dll (for GL 1.1 functions)
-    if (wglGetProcAddress(name)) |proc| return proc;
+    if (wglProc(name)) |proc| return proc;
     if (g_opengl32) |lib| {
         return GetProcAddress(lib, name);
     }
@@ -1071,8 +1079,8 @@ fn createModernGLContext(hwnd: HWND) !struct { hdc: HDC, hglrc: HGLRC } {
     }
 
     // Step 2: Load WGL extension functions
-    const wglCreateContextAttribsARB: ?WglCreateContextAttribsARB = @ptrCast(wglGetProcAddress("wglCreateContextAttribsARB"));
-    const wglChoosePixelFormatARB: ?WglChoosePixelFormatARB = @ptrCast(wglGetProcAddress("wglChoosePixelFormatARB"));
+    const wglCreateContextAttribsARB: ?WglCreateContextAttribsARB = @ptrCast(wglProc("wglCreateContextAttribsARB"));
+    const wglChoosePixelFormatARB: ?WglChoosePixelFormatARB = @ptrCast(wglProc("wglChoosePixelFormatARB"));
 
     if (wglCreateContextAttribsARB == null or wglChoosePixelFormatARB == null) {
         // No modern WGL — keep legacy context
@@ -1358,7 +1366,7 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     g_hglrc = gl_ctx.hglrc;
 
     // Enable vsync
-    const wglSwapIntervalEXT: ?WglSwapIntervalEXT = @ptrCast(wglGetProcAddress("wglSwapIntervalEXT"));
+    const wglSwapIntervalEXT: ?WglSwapIntervalEXT = @ptrCast(wglProc("wglSwapIntervalEXT"));
     if (wglSwapIntervalEXT) |swapInterval| {
         _ = swapInterval(1);
     }
