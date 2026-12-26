@@ -71,21 +71,21 @@ and why the runtime refuses to start when either is absent.
 
 The version scheme is `<terminal branch major>.<minor>.<yyMM><ddNNN>` — not semver. Only the
 leading `1.<minor>` carries meaning: it names the `microsoft/terminal` branch the build came
-from. `1.24.*` is the stable servicing branch; `1.25.*` is `main` and is published only as
-`-preview`.
+from. `1.25.*` is the stable servicing branch; `1.26.*` is published only as `-preview`.
 
 The trailing group is regrouped into the file version stamped in the binaries: package
-`1.24.260710001` is file version `1.24.2607.10001`, i.e. `yyMM` = `2607` and `ddNNN` = `10001`.
+`1.25.261109001` is file version `1.25.2611.09001`, i.e. `yyMM` = `2611` and `ddNNN` = `09001`.
 `vendor.json` records both, so a shipped binary can be traced back to a package.
 
-We pin `1.24`. The fix we depend on (#17741) is in `release-1.22` and later, so stable `1.24`
-has it. The kitty keyboard protocol implementation ([#19817][kitty], Feb 2026) is on
-`release-1.25` and `main` only — and we deliberately do not want it: it makes the console host
-parse and re-encode kitty sequences itself rather than passing the terminal's bytes through
-untouched.
+We pin `1.25`. The fix we depend on (#17741) is in `release-1.22` and later. `1.25` also carries
+the kitty keyboard protocol implementation ([#19817][kitty], Feb 2026), which we do not want: it
+makes the console host parse and re-encode kitty sequences itself rather than passing the
+terminal's bytes through untouched. In ConPTY mode `1.25` keeps it off, forwarding the app's
+output and the terminal's kitty-encoded keys byte for byte. A comment in `src/host/VtIo.cpp` calls
+that temporary ([#19847][kitty-off]), so check it in the release being taken.
 
-Re-run the Windows keyboard QA matrix when bumping, especially across a `1.25` promotion to
-stable.
+Re-run the Windows keyboard QA matrix when bumping, especially to a release that no longer keeps
+the kitty implementation off in ConPTY mode.
 
 ## Updating
 
@@ -99,7 +99,7 @@ https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/<version
 ```
 
 Extract each `from` path over the file of the same name in each target directory. Update
-`version`, `file_version` and `nupkg_sha256` under `source`, and each file's `size` and `sha256`.
+`version`, `file_version`, `url` and `nupkg_sha256` under `source`, and each file's `size` and `sha256`.
 Then run `just verify-vendored` — it fails until every recorded hash matches the bytes on disk,
 so a file you forgot to update, or a hash you forgot to change, does not get past you.
 
@@ -118,3 +118,4 @@ manifests.
 
 [pr]: https://github.com/microsoft/terminal/pull/17741
 [kitty]: https://github.com/microsoft/terminal/pull/19817
+[kitty-off]: https://github.com/microsoft/terminal/issues/19847
