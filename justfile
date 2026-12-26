@@ -33,6 +33,8 @@ _zig-target target:
     case "{{ target }}" in
         x86_64-linux)    echo "x86_64-linux-gnu" ;;
         aarch64-linux)   echo "aarch64-linux-gnu" ;;
+        x86_64-windows)  echo "x86_64-windows-gnu" ;;
+        aarch64-windows) echo "aarch64-windows-gnu" ;;
         *)               echo "{{ target }}" ;;
     esac
 
@@ -199,6 +201,7 @@ build-runtime *flags:
     elif [ -n "${WINDIR:-}" ]; then
         # Host Windows build forced to GNU target above
         config_dir="{{ justfile_directory() }}/target/x86_64-pc-windows-gnu/$cargo_profile"
+        zig_target="-Dtarget=$(just _zig-target x86_64-windows)"
     else
         config_dir="{{ justfile_directory() }}/target/$cargo_profile"
     fi
