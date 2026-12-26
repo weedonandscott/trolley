@@ -145,7 +145,7 @@ build-config *flags:
 
 # Build the trolley runtime
 # Flags: [--release] [--target <triple>] [--system <path>]
-# No target flag = host default
+# No target flag = host default (on Linux, <arch>-linux)
 # Examples:
 #   just build-runtime --target x86_64-linux
 #   just build-runtime --target aarch64-macos --release
@@ -180,6 +180,9 @@ build-runtime *flags:
             *)         echo "Unknown flag: $flag" >&2; exit 1 ;;
         esac
     done
+    if [ -z "$target" ] && [[ "$(uname -s)" == "Linux" ]]; then
+        target="$(uname -m)-linux"
+    fi
 
     # Build config staticlib.
     # Zig uses LLD (GNU-style linking), so on Windows the config crate must
